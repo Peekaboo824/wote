@@ -59,8 +59,19 @@ class ResidualDynamicsPredictor(nn.Module):
         # final residual output conv, zero-initialised so Delta B ~= 0 at
         # training start (B_hat == B^{kin}).
         self.out = nn.Conv2d(hidden, in_channels, kernel_size=1)
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
+        # nn.init.zeros_(self.out.weight)
+        # nn.init.zeros_(self.out.bias)
+        nn.init.normal_(
+            self.out.weight,
+            mean=0.0,
+            std=1e-3,
+        )
+
+        if self.out.bias is not None:
+            nn.init.zeros_(
+                self.out.bias
+            )
+
 
     def forward(self, bev_cur, kin_bev, latent=None):
         """

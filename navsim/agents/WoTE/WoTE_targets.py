@@ -117,14 +117,26 @@ class WoTETargetBuilder(AbstractTargetBuilder):
                     scene.frames[prev_frame_idx].ego_status.ego_pose[2]
                     if prev_frame_idx >= 0 else cur_ego_yaw
                 )
-                agent_motion_states = self._compute_agent_motion_targets(
-                    annotations,
-                    prev_annotations,
-                    dt=self._frame_dt,
-                    cur_ego_yaw=cur_ego_yaw,
-                    prev_ego_yaw=prev_ego_yaw,
+                agent_motion_states, agent_motion_valid = (
+                    self._compute_agent_motion_targets(
+                        annotations,
+                        prev_annotations,
+                        dt=self._frame_dt,
+                        cur_ego_yaw=cur_ego_yaw,
+                        prev_ego_yaw=prev_ego_yaw,
+                    )
                 )
+
                 result["agent_motion_states"] = agent_motion_states
+                result["agent_motion_valid"] = agent_motion_valid
+                # agent_motion_states = self._compute_agent_motion_targets(
+                #     annotations,
+                #     prev_annotations,
+                #     dt=self._frame_dt,
+                #     cur_ego_yaw=cur_ego_yaw,
+                #     prev_ego_yaw=prev_ego_yaw,
+                # )
+                # result["agent_motion_states"] = agent_motion_states
 
 
         if self._config.use_map_loss:
@@ -232,112 +244,354 @@ class WoTETargetBuilder(AbstractTargetBuilder):
 
         return torch.tensor(agent_states), torch.tensor(agent_labels)
 
+    # def _select_nearest_agents(self, annotations):
+    #     """
+    #     Filters objects to "vehicle" within the lidar bounds, keeps the nearest
+    #     ``max_agents`` from the ego, and zero-pads to a fixed-length array.
+
+    #     :param annotations: annotation dataclass
+    #     :return: ``(agent_states, selected_indices)`` where ``agent_states`` has
+    #         shape ``(max_agents, 5)`` and ``selected_indices`` holds the
+    #         annotation indices kept (in distance-sorted order), padded with -1.
+    #     """
+    #     max_agents = self._config.num_bounding_boxes
+    #     agent_states_list: List[npt.NDArray[np.float32]] = []
+
+    #     def _xy_in_lidar(x, y, config) -> bool:
+    #         return (config.lidar_min_x <= x <= config.lidar_max_x) and (
+    #             config.lidar_min_y <= y <= config.lidar_max_y
+    #         )
+
+    #     for box, name in zip(annotations.boxes, annotations.names):
+    #         box_x, box_y, box_heading, box_length, box_width = (
+    #             box[BoundingBoxIndex.X],
+    #             box[BoundingBoxIndex.Y],
+    #             box[BoundingBoxIndex.HEADING],
+    #             box[BoundingBoxIndex.LENGTH],
+    #             box[BoundingBoxIndex.WIDTH],
+    #         )
+
+    #         if name == "vehicle" and _xy_in_lidar(box_x, box_y, self._config):
+    #             agent_states_list.append(
+    #                 np.array([box_x, box_y, box_heading, box_length, box_width], dtype=np.float32)
+    #             )
+
+    #     agents_states_arr = np.array(agent_states_list, dtype=np.float32) if agent_states_list else np.zeros((0, 5), dtype=np.float32)
+
+    #     # filter num_instances nearest
+    #     agent_states = np.zeros((max_agents, BoundingBox2DIndex.size()), dtype=np.float32)
+    #     selected_indices = np.full(max_agents, -1, dtype=np.int64)
+
+    #     if len(agents_states_arr) > 0:
+    #         distances = np.linalg.norm(agents_states_arr[..., BoundingBox2DIndex.POINT], axis=-1)
+    #         argsort = np.argsort(distances)[:max_agents]
+
+    #         # filter detections
+    #         agents_states_arr = agents_states_arr[argsort]
+    #         agent_states[: len(agents_states_arr)] = agents_states_arr
+    #         selected_indices[: len(agents_states_arr)] = argsort
+
+    #     return agent_states, selected_indices
     def _select_nearest_agents(self, annotations):
         """
-        Filters objects to "vehicle" within the lidar bounds, keeps the nearest
-        ``max_agents`` from the ego, and zero-pads to a fixed-length array.
+        Select nearest valid vehicles while preserving ORIGINAL annotation indices.
 
-        :param annotations: annotation dataclass
-        :return: ``(agent_states, selected_indices)`` where ``agent_states`` has
-            shape ``(max_agents, 5)`` and ``selected_indices`` holds the
-            annotation indices kept (in distance-sorted order), padded with -1.
+        Returns:
+            agent_states:
+                np.ndarray, shape [max_agents, 5]
+                (x, y, heading, length, width)
+
+            selected_indices:
+                np.ndarray, shape [max_agents]
+                indices into the ORIGINAL annotations arrays.
+                Invalid/padded entries are -1.
         """
         max_agents = self._config.num_bounding_boxes
-        agent_states_list: List[npt.NDArray[np.float32]] = []
+
+        agent_states_list = []
+        original_indices = []
 
         def _xy_in_lidar(x, y, config) -> bool:
-            return (config.lidar_min_x <= x <= config.lidar_max_x) and (
-                config.lidar_min_y <= y <= config.lidar_max_y
+            return (
+                config.lidar_min_x <= x <= config.lidar_max_x
+                and config.lidar_min_y <= y <= config.lidar_max_y
             )
 
-        for box, name in zip(annotations.boxes, annotations.names):
-            box_x, box_y, box_heading, box_length, box_width = (
-                box[BoundingBoxIndex.X],
-                box[BoundingBoxIndex.Y],
-                box[BoundingBoxIndex.HEADING],
-                box[BoundingBoxIndex.LENGTH],
-                box[BoundingBoxIndex.WIDTH],
-            )
+        # IMPORTANT:
+        # ann_idx is the index in the ORIGINAL annotations.
+        for ann_idx, (box, name) in enumerate(
+            zip(annotations.boxes, annotations.names)
+        ):
+            box_x = box[BoundingBoxIndex.X]
+            box_y = box[BoundingBoxIndex.Y]
 
-            if name == "vehicle" and _xy_in_lidar(box_x, box_y, self._config):
-                agent_states_list.append(
-                    np.array([box_x, box_y, box_heading, box_length, box_width], dtype=np.float32)
+            if name != "vehicle":
+                continue
+
+            if not _xy_in_lidar(box_x, box_y, self._config):
+                continue
+
+            box_heading = box[BoundingBoxIndex.HEADING]
+            box_length = box[BoundingBoxIndex.LENGTH]
+            box_width = box[BoundingBoxIndex.WIDTH]
+
+            agent_states_list.append(
+                np.array(
+                    [
+                        box_x,
+                        box_y,
+                        box_heading,
+                        box_length,
+                        box_width,
+                    ],
+                    dtype=np.float32,
                 )
+            )
 
-        agents_states_arr = np.array(agent_states_list, dtype=np.float32) if agent_states_list else np.zeros((0, 5), dtype=np.float32)
+            # Preserve index into original annotations.
+            original_indices.append(ann_idx)
 
-        # filter num_instances nearest
-        agent_states = np.zeros((max_agents, BoundingBox2DIndex.size()), dtype=np.float32)
-        selected_indices = np.full(max_agents, -1, dtype=np.int64)
+        agent_states = np.zeros(
+            (max_agents, BoundingBox2DIndex.size()),
+            dtype=np.float32,
+        )
+        selected_indices = np.full(
+            max_agents,
+            -1,
+            dtype=np.int64,
+        )
 
-        if len(agents_states_arr) > 0:
-            distances = np.linalg.norm(agents_states_arr[..., BoundingBox2DIndex.POINT], axis=-1)
-            argsort = np.argsort(distances)[:max_agents]
+        if len(agent_states_list) == 0:
+            return agent_states, selected_indices
 
-            # filter detections
-            agents_states_arr = agents_states_arr[argsort]
-            agent_states[: len(agents_states_arr)] = agents_states_arr
-            selected_indices[: len(agents_states_arr)] = argsort
+        states_arr = np.asarray(
+            agent_states_list,
+            dtype=np.float32,
+        )
+        original_indices = np.asarray(
+            original_indices,
+            dtype=np.int64,
+        )
+
+        distances = np.linalg.norm(
+            states_arr[..., BoundingBox2DIndex.POINT],
+            axis=-1,
+        )
+
+        order = np.argsort(distances)[:max_agents]
+
+        states_arr = states_arr[order]
+
+        # KEY FIX:
+        # map sorted filtered indices back to ORIGINAL annotation indices.
+        sorted_original_indices = original_indices[order]
+
+        num_selected = len(states_arr)
+
+        agent_states[:num_selected] = states_arr
+        selected_indices[:num_selected] = sorted_original_indices
 
         return agent_states, selected_indices
 
-    def _compute_agent_motion_targets(self, annotations, prev_annotations, dt, cur_ego_yaw=0.0, prev_ego_yaw=0.0):
-        """
-        Computes per-agent CTRV motion ground truth ``[v, omega]`` (forward speed
-        and yaw rate) aligned with the ``agent_states`` ordering.
+    # def _compute_agent_motion_targets(self, annotations, prev_annotations, dt, cur_ego_yaw=0.0, prev_ego_yaw=0.0):
+    #     """
+    #     Computes per-agent CTRV motion ground truth ``[v, omega]`` (forward speed
+    #     and yaw rate) aligned with the ``agent_states`` ordering.
 
-        The annotation boxes carry **ego-local** per-frame headings and
-        ``velocity_3d`` is also ego-local, so the longitudinal speed is the
-        ego-local dot product (rotation-invariant, equals the world-frame
-        forward speed). The yaw rate compares headings from two different ego
-        poses, so the ego-local headings are first converted to the global
-        frame (``h_global = h_local + ego_yaw``) before differencing; this keeps
-        ``omega`` as the agent's physical yaw rate (frame-mixing would otherwise
-        leak the ego's own yaw change into the target).
+    #     The annotation boxes carry **ego-local** per-frame headings and
+    #     ``velocity_3d`` is also ego-local, so the longitudinal speed is the
+    #     ego-local dot product (rotation-invariant, equals the world-frame
+    #     forward speed). The yaw rate compares headings from two different ego
+    #     poses, so the ego-local headings are first converted to the global
+    #     frame (``h_global = h_local + ego_yaw``) before differencing; this keeps
+    #     ``omega`` as the agent's physical yaw rate (frame-mixing would otherwise
+    #     leak the ego's own yaw change into the target).
 
-        :param annotations: current frame annotation dataclass
-        :param prev_annotations: previous frame annotation dataclass (or None)
-        :param dt: inter-frame time step in seconds
-        :param cur_ego_yaw: current frame ego yaw (global frame, radians)
-        :param prev_ego_yaw: previous frame ego yaw (global frame, radians)
-        :return: ``torch.Tensor`` of shape ``(max_agents, 2)``
+    #     :param annotations: current frame annotation dataclass
+    #     :param prev_annotations: previous frame annotation dataclass (or None)
+    #     :param dt: inter-frame time step in seconds
+    #     :param cur_ego_yaw: current frame ego yaw (global frame, radians)
+    #     :param prev_ego_yaw: previous frame ego yaw (global frame, radians)
+    #     :return: ``torch.Tensor`` of shape ``(max_agents, 2)``
+    #     """
+    #     _, selected_indices = self._select_nearest_agents(annotations)
+
+    #     max_agents = self._config.num_bounding_boxes
+    #     motion_states = np.zeros((max_agents, 2), dtype=np.float32)
+
+    #     # map track_tokens of the previous frame to their annotation index
+    #     prev_track_to_idx = {}
+    #     if prev_annotations is not None:
+    #         for idx, token in enumerate(prev_annotations.track_tokens):
+    #             prev_track_to_idx[token] = idx
+
+    #     for slot, ann_idx in enumerate(selected_indices):
+    #         if ann_idx < 0:
+    #             continue
+    #         velocity = annotations.velocity_3d[ann_idx]
+    #         heading = annotations.boxes[ann_idx][BoundingBoxIndex.HEADING]
+
+    #         # longitudinal speed: ego-local velocity projected onto ego-local
+    #         # heading (dot product is invariant to the common ego rotation)
+    #         v = velocity[0] * np.cos(heading) + velocity[1] * np.sin(heading)
+
+    #         # yaw rate: cross-frame *global* heading difference via track_tokens
+    #         omega = 0.0
+    #         track_token = annotations.track_tokens[ann_idx]
+    #         prev_idx = prev_track_to_idx.get(track_token, -1)
+    #         if prev_idx >= 0 and dt > 0.0:
+    #             prev_heading = prev_annotations.boxes[prev_idx][BoundingBoxIndex.HEADING]
+    #             h_global = heading + cur_ego_yaw
+    #             prev_h_global = prev_heading + prev_ego_yaw
+    #             dtheta = h_global - prev_h_global
+    #             dtheta = np.arctan2(np.sin(dtheta), np.cos(dtheta))  # wrap to [-pi, pi]
+    #             omega = dtheta / dt
+
+    #         motion_states[slot] = np.array([v, omega], dtype=np.float32)
+
+    #     return torch.tensor(motion_states)
+
+    def _compute_agent_motion_targets(
+        self,
+        annotations,
+        prev_annotations,
+        dt,
+        cur_ego_yaw=0.0,
+        prev_ego_yaw=0.0,
+    ):
         """
-        _, selected_indices = self._select_nearest_agents(annotations)
+        Compute CTRV motion target [v, omega] and per-component validity.
+
+        Returns:
+            motion_states:
+                Tensor [max_agents, 2]
+                [:, 0] = signed longitudinal speed v
+                [:, 1] = yaw rate omega
+
+            motion_valid:
+                Tensor [max_agents, 2]
+                [:, 0] = speed target valid
+                [:, 1] = yaw-rate target valid
+        """
+        _, selected_indices = self._select_nearest_agents(
+            annotations
+        )
 
         max_agents = self._config.num_bounding_boxes
-        motion_states = np.zeros((max_agents, 2), dtype=np.float32)
 
-        # map track_tokens of the previous frame to their annotation index
+        motion_states = np.zeros(
+            (max_agents, 2),
+            dtype=np.float32,
+        )
+        motion_valid = np.zeros(
+            (max_agents, 2),
+            dtype=np.float32,
+        )
+
         prev_track_to_idx = {}
+
         if prev_annotations is not None:
-            for idx, token in enumerate(prev_annotations.track_tokens):
+            for idx, token in enumerate(
+                prev_annotations.track_tokens
+            ):
                 prev_track_to_idx[token] = idx
 
         for slot, ann_idx in enumerate(selected_indices):
             if ann_idx < 0:
                 continue
-            velocity = annotations.velocity_3d[ann_idx]
-            heading = annotations.boxes[ann_idx][BoundingBoxIndex.HEADING]
 
-            # longitudinal speed: ego-local velocity projected onto ego-local
-            # heading (dot product is invariant to the common ego rotation)
-            v = velocity[0] * np.cos(heading) + velocity[1] * np.sin(heading)
+            heading = float(
+                annotations.boxes[ann_idx][
+                    BoundingBoxIndex.HEADING
+                ]
+            )
 
-            # yaw rate: cross-frame *global* heading difference via track_tokens
+            velocity = np.asarray(
+                annotations.velocity_3d[ann_idx],
+                dtype=np.float32,
+            )
+
+            # -----------------------------
+            # Signed longitudinal velocity
+            # -----------------------------
+            if (
+                velocity.shape[0] >= 2
+                and np.isfinite(velocity[:2]).all()
+                and np.isfinite(heading)
+            ):
+                vx = float(velocity[0])
+                vy = float(velocity[1])
+
+                v = (
+                    vx * np.cos(heading)
+                    + vy * np.sin(heading)
+                )
+
+                motion_states[slot, 0] = v
+                motion_valid[slot, 0] = 1.0
+
+            # -----------------------------
+            # Yaw rate
+            # -----------------------------
             omega = 0.0
+
             track_token = annotations.track_tokens[ann_idx]
-            prev_idx = prev_track_to_idx.get(track_token, -1)
-            if prev_idx >= 0 and dt > 0.0:
-                prev_heading = prev_annotations.boxes[prev_idx][BoundingBoxIndex.HEADING]
-                h_global = heading + cur_ego_yaw
-                prev_h_global = prev_heading + prev_ego_yaw
-                dtheta = h_global - prev_h_global
-                dtheta = np.arctan2(np.sin(dtheta), np.cos(dtheta))  # wrap to [-pi, pi]
-                omega = dtheta / dt
+            prev_idx = prev_track_to_idx.get(
+                track_token,
+                -1,
+            )
 
-            motion_states[slot] = np.array([v, omega], dtype=np.float32)
+            if (
+                prev_idx >= 0
+                and dt > 0.0
+            ):
+                prev_heading = float(
+                    prev_annotations.boxes[prev_idx][
+                        BoundingBoxIndex.HEADING
+                    ]
+                )
 
-        return torch.tensor(motion_states)
+                if (
+                    np.isfinite(prev_heading)
+                    and np.isfinite(heading)
+                ):
+                    # local heading -> global heading
+                    h_global = (
+                        heading
+                        + float(cur_ego_yaw)
+                    )
+                    prev_h_global = (
+                        prev_heading
+                        + float(prev_ego_yaw)
+                    )
+
+                    dtheta = (
+                        h_global
+                        - prev_h_global
+                    )
+
+                    # wrap to [-pi, pi]
+                    dtheta = np.arctan2(
+                        np.sin(dtheta),
+                        np.cos(dtheta),
+                    )
+
+                    omega = dtheta / dt
+
+                    if np.isfinite(omega):
+                        motion_states[slot, 1] = omega
+                        motion_valid[slot, 1] = 1.0
+
+        return (
+            torch.tensor(
+                motion_states,
+                dtype=torch.float32,
+            ),
+            torch.tensor(
+                motion_valid,
+                dtype=torch.float32,
+            ),
+        )
 
     def _compute_bev_semantic_map(
             self, annotations, map_api, ego_pose

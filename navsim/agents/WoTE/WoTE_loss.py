@@ -56,7 +56,10 @@ def compute_wote_loss(
 
         # KiBEV: per-agent motion loss (forward speed, yaw rate)
         use_agent_motion = config.use_agent_motion if hasattr(config, "use_agent_motion") else True
-        if use_agent_motion and "agent_motion_states" in predictions:
+        if (
+            use_agent_motion
+            and "agent_motion_states" in predictions
+        ):
             agent_motion_loss = compute_agent_motion_loss(
                 targets["agent_states"],
                 targets["agent_labels"],
@@ -64,10 +67,32 @@ def compute_wote_loss(
                 predictions["agent_labels"],
                 predictions["agent_motion_states"],
                 targets["agent_motion_states"],
+                targets["agent_motion_valid"],
                 config,
             )
-            agent_motion_weight = config.agent_motion_weight if hasattr(config, "agent_motion_weight") else 1.0
-            loss_dict['agent_motion_loss'] = agent_motion_loss * agent_motion_weight
+
+            agent_motion_weight = (
+                config.agent_motion_weight
+                if hasattr(config, "agent_motion_weight")
+                else 1.0
+            )
+
+            loss_dict["agent_motion_loss"] = (
+                agent_motion_loss
+                * agent_motion_weight
+            )
+        # if use_agent_motion and "agent_motion_states" in predictions:
+        #     agent_motion_loss = compute_agent_motion_loss(
+        #         targets["agent_states"],
+        #         targets["agent_labels"],
+        #         predictions["agent_states"],
+        #         predictions["agent_labels"],
+        #         predictions["agent_motion_states"],
+        #         targets["agent_motion_states"],
+        #         config,
+        #     )
+        #     agent_motion_weight = config.agent_motion_weight if hasattr(config, "agent_motion_weight") else 1.0
+        #     loss_dict['agent_motion_loss'] = agent_motion_loss * agent_motion_weight
 
     if config.use_map_loss:
         use_focal_loss_for_map = config.use_focal_loss_for_map if hasattr(config, 'use_focal_loss_for_map') else False
@@ -264,6 +289,46 @@ def compute_wote_agent_loss(
     return ce_loss, l1_loss
 
 
+# def compute_agent_motion_loss(
+#     gt_states,
+#     gt_valid,
+#     pred_states,
+#     pred_logits,
+#     pred_motion,
+#     gt_motion,
+#     gt_motion_valid,
+#     config,
+# ):
+#     """
+#     Computes the per-agent CTRV motion loss (forward speed, yaw rate) using the
+#     same Hungarian matching as the detection loss, so each predicted query is
+#     compared against the ground-truth agent it was matched to.
+
+#     :param gt_states: ground-truth agent boxes ``(batch, num_gt, 5)``
+#     :param gt_valid: ground-truth valid mask ``(batch, num_gt)``
+#     :param pred_states: predicted agent boxes ``(batch, num_agents, 5)``
+#     :param pred_logits: predicted agent logits ``(batch, num_agents)``
+#     :param pred_motion: predicted motion states ``(batch, num_agents, 2)``
+#     :param gt_motion: ground-truth motion states ``(batch, num_agents, 2)``
+#     :param config: config object
+#     :return: scalar motion loss
+#     """
+#     indices = _hungarian_match_agents(gt_states, gt_valid, pred_states, pred_logits, config)
+#     idx = _get_src_permutation_idx(indices)
+#     idx = (idx[0].to(pred_motion.device), idx[1].to(pred_motion.device))
+
+#     pred_motion_idx = pred_motion[idx]  # [num_matched, 2]
+#     gt_motion_idx = torch.cat([t[i] for t, (_, i) in zip(gt_motion, indices)], dim=0).to(pred_motion.device)  # [num_matched, 2]
+
+#     gt_valid_idx = torch.cat([t[i] for t, (_, i) in zip(gt_valid, indices)], dim=0).float().to(pred_motion.device)  # [num_matched]
+
+#     motion_loss = F.smooth_l1_loss(pred_motion_idx, gt_motion_idx, reduction="none")
+#     motion_loss = motion_loss.sum(-1) * gt_valid_idx
+#     motion_loss = motion_loss.mean()
+
+#     return motion_loss
+
+
 def compute_agent_motion_loss(
     gt_states,
     gt_valid,
@@ -271,37 +336,90 @@ def compute_agent_motion_loss(
     pred_logits,
     pred_motion,
     gt_motion,
+    gt_motion_valid,
     config,
 ):
     """
-    Computes the per-agent CTRV motion loss (forward speed, yaw rate) using the
-    same Hungarian matching as the detection loss, so each predicted query is
-    compared against the ground-truth agent it was matched to.
-
-    :param gt_states: ground-truth agent boxes ``(batch, num_gt, 5)``
-    :param gt_valid: ground-truth valid mask ``(batch, num_gt)``
-    :param pred_states: predicted agent boxes ``(batch, num_agents, 5)``
-    :param pred_logits: predicted agent logits ``(batch, num_agents)``
-    :param pred_motion: predicted motion states ``(batch, num_agents, 2)``
-    :param gt_motion: ground-truth motion states ``(batch, num_agents, 2)``
-    :param config: config object
-    :return: scalar motion loss
+    CTRV motion loss with:
+      1. the same Hungarian assignment as agent detection;
+      2. per-component validity for [v, omega];
+      3. normalization only over valid supervised components.
     """
-    indices = _hungarian_match_agents(gt_states, gt_valid, pred_states, pred_logits, config)
+
+    indices = _hungarian_match_agents(
+        gt_states,
+        gt_valid,
+        pred_states,
+        pred_logits,
+        config,
+    )
+
     idx = _get_src_permutation_idx(indices)
-    idx = (idx[0].to(pred_motion.device), idx[1].to(pred_motion.device))
+    idx = (
+        idx[0].to(pred_motion.device),
+        idx[1].to(pred_motion.device),
+    )
 
-    pred_motion_idx = pred_motion[idx]  # [num_matched, 2]
-    gt_motion_idx = torch.cat([t[i] for t, (_, i) in zip(gt_motion, indices)], dim=0).to(pred_motion.device)  # [num_matched, 2]
+    pred_motion_idx = pred_motion[idx]
 
-    gt_valid_idx = torch.cat([t[i] for t, (_, i) in zip(gt_valid, indices)], dim=0).float().to(pred_motion.device)  # [num_matched]
+    gt_motion_idx = torch.cat(
+        [
+            target[target_idx]
+            for target, (_, target_idx)
+            in zip(gt_motion, indices)
+        ],
+        dim=0,
+    ).to(
+        device=pred_motion.device,
+        dtype=pred_motion.dtype,
+    )
 
-    motion_loss = F.smooth_l1_loss(pred_motion_idx, gt_motion_idx, reduction="none")
-    motion_loss = motion_loss.sum(-1) * gt_valid_idx
-    motion_loss = motion_loss.mean()
+    motion_valid_idx = torch.cat(
+        [
+            target[target_idx]
+            for target, (_, target_idx)
+            in zip(gt_motion_valid, indices)
+        ],
+        dim=0,
+    ).to(
+        device=pred_motion.device,
+        dtype=pred_motion.dtype,
+    )
 
-    return motion_loss
+    gt_agent_valid_idx = torch.cat(
+        [
+            target[target_idx]
+            for target, (_, target_idx)
+            in zip(gt_valid, indices)
+        ],
+        dim=0,
+    ).to(
+        device=pred_motion.device,
+        dtype=pred_motion.dtype,
+    )
 
+    # A component is supervised only when:
+    # 1. this is a real GT agent, AND
+    # 2. that motion component has a reliable target.
+    valid = (
+        motion_valid_idx
+        * gt_agent_valid_idx.unsqueeze(-1)
+    )
+
+    element_loss = F.smooth_l1_loss(
+        pred_motion_idx,
+        gt_motion_idx,
+        reduction="none",
+    )
+
+    weighted_loss = (
+        element_loss
+        * valid
+    )
+
+    denom = valid.sum().clamp_min(1.0)
+
+    return weighted_loss.sum() / denom
 
 @torch.no_grad()
 def _get_ce_cost(gt_valid: torch.Tensor, pred_logits: torch.Tensor) -> torch.Tensor:
