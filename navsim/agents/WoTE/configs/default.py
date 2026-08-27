@@ -187,3 +187,13 @@ class WoTEConfig:
     offset_im_reward_weight = 0.1
     im_loss_weight = 1.0
     metric_loss_weight = 1.0
+
+    # Agent detection supervision
+    use_agent_loss: bool = True
+
+    agent_class_weight: float = 10.0
+    agent_box_weight: float = 1.0
+
+    # KiBEV motion
+    use_agent_motion: bool = True
+    agent_motion_weight: float = 1.0

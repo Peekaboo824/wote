@@ -15,23 +15,27 @@ export OPENSCENE_DATA_ROOT="/vepfs-mlp2/c20250505/240906016/jjy/WoTE_copy/datase
 CONFIG_NAME=default
 
 # training
-python ./navsim/planning/script/run_training.py \
-agent=WoTE_agent \
-agent.config._target_=navsim.agents.WoTE.configs.${CONFIG_NAME}.WoTEConfig \
-experiment_name=WoTE/${CONFIG_NAME} \
-scene_filter=navtrain \
-dataloader.params.batch_size=64 \
-dataloader.params.num_workers=8 \
-trainer.params.max_epochs=30 \
-+trainer.params.devices=2 \
-++trainer.params.strategy=ddp_find_unused_parameters_true \
-split=trainval
+# python ./navsim/planning/script/run_training.py \
+# agent=WoTE_agent \
+# agent.config._target_=navsim.agents.WoTE.configs.${CONFIG_NAME}.WoTEConfig \
+# experiment_name=WoTE/${CONFIG_NAME} \
+# scene_filter=navtrain \
+# dataloader.params.batch_size=64 \
+# dataloader.params.num_workers=8 \
+# trainer.params.max_epochs=20 \
+# +trainer.params.devices=2 \
+# ++trainer.params.strategy=ddp_find_unused_parameters_true \
+# # ++trainer.params.precision=32 \
+# # ++trainer.params.gradient_clip_val=1.0 \
+# # ++trainer.params.gradient_clip_algorithm=norm \
+# # ++trainer.params.detect_anomaly=true \
+# split=trainval
 
 # evaluation (训练完成后再取消注释运行)
-# python ./navsim/planning/script/run_pdm_score.py \
-# agent=WoTE_agent \
-# 'agent.checkpoint_path="/vepfs-mlp2/c20250505/240906016/jjy/WoTE_copy/exp/WoTE/default/lightning_logs/version_2/checkpoints/epoch=29-step=19950.ckpt"' \
-# agent.config._target_=navsim.agents.WoTE.configs.${CONFIG_NAME}.WoTEConfig \
-# experiment_name=eval/WoTE/${CONFIG_NAME}/ \
-# split=test \
-# scene_filter=navtest \
+python ./navsim/planning/script/run_pdm_score.py \
+agent=WoTE_agent \
+'agent.checkpoint_path="/vepfs-mlp2/c20250505/240906016/jjy/WoTE_copy/exp/WoTE/default/lightning_logs/version_5/checkpoints/epoch=4-step=3325.ckpt"' \
+agent.config._target_=navsim.agents.WoTE.configs.${CONFIG_NAME}.WoTEConfig \
+experiment_name=eval/WoTE/${CONFIG_NAME}/ \
+split=test \
+scene_filter=navtest \

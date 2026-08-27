@@ -1,4 +1,5 @@
 from typing import Dict
+from matplotlib import scale
 from scipy.optimize import linear_sum_assignment
 
 import torch
@@ -406,9 +407,30 @@ def compute_agent_motion_loss(
         * gt_agent_valid_idx.unsqueeze(-1)
     )
 
+    gt_motion_idx = gt_motion_idx.clone()
+
+    gt_motion_idx[:, 0] = gt_motion_idx[:, 0].clamp(
+        config.motion_speed_min,
+        config.motion_speed_max,
+    )
+
+    gt_motion_idx[:, 1] = gt_motion_idx[:, 1].clamp(
+        config.motion_omega_min,
+        config.motion_omega_max,
+    )
+
+
+    scale = pred_motion_idx.new_tensor([
+        (config.motion_speed_max - config.motion_speed_min) / 2.0,
+        (config.motion_omega_max - config.motion_omega_min) / 2.0,
+    ]).clamp_min(1e-6)
+
+    pred_norm = pred_motion_idx / scale
+    gt_norm = gt_motion_idx / scale
+
     element_loss = F.smooth_l1_loss(
-        pred_motion_idx,
-        gt_motion_idx,
+        pred_norm,
+        gt_norm,
         reduction="none",
     )
 

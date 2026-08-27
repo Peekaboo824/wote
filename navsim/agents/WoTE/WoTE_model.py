@@ -980,33 +980,66 @@ class WoTEModel(nn.Module):
 
         return result
 
-       
-    def weighted_reward_calculation(self, im_rewards, sim_rewards) -> torch.Tensor:
-        """
-        Calculate the final reward for each trajectory based on the given weights.
+    
+    def weighted_reward_calculation(
+        self,
+        im_rewards,
+        sim_rewards,
+    ):
+        eps = 1e-6
 
-        Args:
-            im_rewards (torch.Tensor): Imitation rewards for each trajectory. Shape: [batch_size, num_traj]
-            sim_rewards (List[torch.Tensor]): List of metric rewards for each trajectory. Each tensor shape: [batch_size, num_traj]
-            w (List[float]): List of weights for combining the rewards.
-
-        Returns:
-            torch.Tensor: Final weighted reward for each trajectory. Shape: [batch_size, num_traj]
-        """
-        assert len(sim_rewards) == 5, "Expected 4 metric rewards: S_NC, S_DAC, S_TTC, S_EP, S_COMFORT"
-        # Extract metric rewards
         w = self.reward_weights
+
         S_NC, S_DAC, S_EP, S_TTC, S_COMFORT = sim_rewards
-        S_NC, S_DAC, S_EP, S_TTC, S_COMFORT = S_NC.squeeze(-1), S_DAC.squeeze(-1), S_EP.squeeze(-1), S_TTC.squeeze(-1), S_COMFORT.squeeze(-1)
-        #self.metric_keys = ['no_at_fault_collisions', 'drivable_area_compliance', 'ego_progress', 'time_to_collision_within_bound', 'comfort']
-        # Calculate assembled cost based on the provided formula
-        assembled_cost = (
-            w[0] * torch.log(im_rewards) +
-            w[1] * torch.log(S_NC) +
-            w[2] * torch.log(S_DAC) +
-            w[3] * torch.log(5 * S_TTC + 2 * S_COMFORT + 5 * S_EP)
+
+        S_NC = S_NC.squeeze(-1)
+        S_DAC = S_DAC.squeeze(-1)
+        S_EP = S_EP.squeeze(-1)
+        S_TTC = S_TTC.squeeze(-1)
+        S_COMFORT = S_COMFORT.squeeze(-1)
+
+        im_rewards = im_rewards.clamp_min(eps)
+        S_NC = S_NC.clamp_min(eps)
+        S_DAC = S_DAC.clamp_min(eps)
+
+        mixed_reward = (
+            5.0 * S_TTC
+            + 2.0 * S_COMFORT
+            + 5.0 * S_EP
+        ).clamp_min(eps)
+
+        return (
+            w[0] * torch.log(im_rewards)
+            + w[1] * torch.log(S_NC)
+            + w[2] * torch.log(S_DAC)
+            + w[3] * torch.log(mixed_reward)
         )
-        return assembled_cost
+    # def weighted_reward_calculation(self, im_rewards, sim_rewards) -> torch.Tensor:
+    #     """
+    #     Calculate the final reward for each trajectory based on the given weights.
+
+    #     Args:
+    #         im_rewards (torch.Tensor): Imitation rewards for each trajectory. Shape: [batch_size, num_traj]
+    #         sim_rewards (List[torch.Tensor]): List of metric rewards for each trajectory. Each tensor shape: [batch_size, num_traj]
+    #         w (List[float]): List of weights for combining the rewards.
+
+    #     Returns:
+    #         torch.Tensor: Final weighted reward for each trajectory. Shape: [batch_size, num_traj]
+    #     """
+    #     assert len(sim_rewards) == 5, "Expected 4 metric rewards: S_NC, S_DAC, S_TTC, S_EP, S_COMFORT"
+    #     # Extract metric rewards
+    #     w = self.reward_weights
+    #     S_NC, S_DAC, S_EP, S_TTC, S_COMFORT = sim_rewards
+    #     S_NC, S_DAC, S_EP, S_TTC, S_COMFORT = S_NC.squeeze(-1), S_DAC.squeeze(-1), S_EP.squeeze(-1), S_TTC.squeeze(-1), S_COMFORT.squeeze(-1)
+    #     #self.metric_keys = ['no_at_fault_collisions', 'drivable_area_compliance', 'ego_progress', 'time_to_collision_within_bound', 'comfort']
+    #     # Calculate assembled cost based on the provided formula
+    #     assembled_cost = (
+    #         w[0] * torch.log(im_rewards) +
+    #         w[1] * torch.log(S_NC) +
+    #         w[2] * torch.log(S_DAC) +
+    #         w[3] * torch.log(5 * S_TTC + 2 * S_COMFORT + 5 * S_EP)
+    #     )
+    #     return assembled_cost
 
 class AgentHead(nn.Module):
     def __init__(

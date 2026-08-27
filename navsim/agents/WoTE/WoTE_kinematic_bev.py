@@ -393,6 +393,19 @@ def sample_bev_at(
     h = points[..., 0].float()
     w = points[..., 1].float()
 
+    finite = torch.isfinite(h) & torch.isfinite(w)
+
+    h = torch.where(
+        finite,
+        h,
+        torch.zeros_like(h),
+    )
+    w = torch.where(
+        finite,
+        w,
+        torch.zeros_like(w),
+    )
+
     h0_raw = torch.floor(h).long()
     w0_raw = torch.floor(w).long()
 
@@ -407,18 +420,23 @@ def sample_bev_at(
         w - w0_raw.to(w.dtype)
     ).unsqueeze(-1)
 
-    valid00 = _corner_valid(
-        h0_raw, w0_raw, H, W
-    )
-    valid01 = _corner_valid(
-        h0_raw, w1_raw, H, W
-    )
-    valid10 = _corner_valid(
-        h1_raw, w0_raw, H, W
-    )
-    valid11 = _corner_valid(
-        h1_raw, w1_raw, H, W
-    )
+    valid00 = _corner_valid(h0_raw, w0_raw, H, W) & finite
+    valid01 = _corner_valid(h0_raw, w1_raw, H, W) & finite
+    valid10 = _corner_valid(h1_raw, w0_raw, H, W) & finite
+    valid11 = _corner_valid(h1_raw, w1_raw, H, W) & finite
+
+    # valid00 = _corner_valid(
+    #     h0_raw, w0_raw, H, W
+    # )
+    # valid01 = _corner_valid(
+    #     h0_raw, w1_raw, H, W
+    # )
+    # valid10 = _corner_valid(
+    #     h1_raw, w0_raw, H, W
+    # )
+    # valid11 = _corner_valid(
+    #     h1_raw, w1_raw, H, W
+    # )
 
     # Clamp only for memory-safe indexing.
     # Invalid corners are zeroed afterwards.
@@ -570,6 +588,19 @@ def splat_features_at(
     h = points[..., 0].float()
     w = points[..., 1].float()
 
+    finite = torch.isfinite(h) & torch.isfinite(w)
+
+    h = torch.where(
+        finite,
+        h,
+        torch.zeros_like(h),
+    )
+    w = torch.where(
+        finite,
+        w,
+        torch.zeros_like(w),
+    )
+
     h0_raw = torch.floor(h).long()
     w0_raw = torch.floor(w).long()
 
@@ -579,18 +610,23 @@ def splat_features_at(
     dh = h - h0_raw.to(h.dtype)
     dw = w - w0_raw.to(w.dtype)
 
-    valid00 = _corner_valid(
-        h0_raw, w0_raw, H, W
-    )
-    valid01 = _corner_valid(
-        h0_raw, w1_raw, H, W
-    )
-    valid10 = _corner_valid(
-        h1_raw, w0_raw, H, W
-    )
-    valid11 = _corner_valid(
-        h1_raw, w1_raw, H, W
-    )
+    valid00 = _corner_valid(h0_raw, w0_raw, H, W) & finite
+    valid01 = _corner_valid(h0_raw, w1_raw, H, W) & finite
+    valid10 = _corner_valid(h1_raw, w0_raw, H, W) & finite
+    valid11 = _corner_valid(h1_raw, w1_raw, H, W) & finite
+
+    # valid00 = _corner_valid(
+    #     h0_raw, w0_raw, H, W
+    # )
+    # valid01 = _corner_valid(
+    #     h0_raw, w1_raw, H, W
+    # )
+    # valid10 = _corner_valid(
+    #     h1_raw, w0_raw, H, W
+    # )
+    # valid11 = _corner_valid(
+    #     h1_raw, w1_raw, H, W
+    # )
 
     h0 = h0_raw.clamp(0, H - 1)
     w0 = w0_raw.clamp(0, W - 1)
