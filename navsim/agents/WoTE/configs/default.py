@@ -79,6 +79,10 @@ class WoTEConfig:
     # detection
     num_bounding_boxes: int = 30
 
+    use_agent_loss: bool = True
+    agent_class_weight: float = 10.0
+    agent_box_weight: float = 1.0
+
     # KiBEV: per-agent motion (forward speed, yaw rate)
     use_agent_motion: bool = True
     # speed / yaw-rate normalization ranges used by the motion head

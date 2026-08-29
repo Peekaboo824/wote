@@ -12,6 +12,56 @@ from datetime import datetime
 from matplotlib.colors import ListedColormap, BoundaryNorm
 from typing import Dict, Any
 
+def _get_agent_loss_weights(config):
+    """
+    Return agent detection loss / Hungarian matching weights.
+
+    KiBEV explicitly depends on the predicted agent boxes and confidence.
+    Silently falling back to zero weights would disable both:
+        1. direct agent detection supervision;
+        2. meaningful Hungarian assignment.
+
+    Therefore missing or invalid weights are treated as configuration errors.
+    """
+    required = [
+        "agent_class_weight",
+        "agent_box_weight",
+    ]
+
+    missing = [
+        name
+        for name in required
+        if not hasattr(config, name)
+    ]
+
+    if missing:
+        raise AttributeError(
+            "Missing required agent detection configuration: "
+            + ", ".join(missing)
+        )
+
+    class_weight = float(config.agent_class_weight)
+    box_weight = float(config.agent_box_weight)
+
+    if class_weight < 0.0:
+        raise ValueError(
+            f"agent_class_weight must be >= 0, got {class_weight}"
+        )
+
+    if box_weight < 0.0:
+        raise ValueError(
+            f"agent_box_weight must be >= 0, got {box_weight}"
+        )
+
+    if class_weight == 0.0 and box_weight == 0.0:
+        raise ValueError(
+            "Both agent_class_weight and agent_box_weight are zero. "
+            "This disables meaningful Hungarian matching and agent "
+            "detection supervision."
+        )
+
+    return class_weight, box_weight
+
 
 def compute_wote_loss(
     targets,
@@ -40,27 +90,64 @@ def compute_wote_loss(
     loss_dict['im_reward_loss'] = im_reward_loss
     loss_dict['sim_reward_loss'] = sim_reward_loss
 
-    use_agent_loss = config.use_agent_loss if hasattr(config, "use_agent_loss") else True
+    # ------------------------------------------------------------------
+    # Agent detection + motion supervision
+    # ------------------------------------------------------------------
+    use_agent_loss = getattr(
+        config,
+        "use_agent_loss",
+        True,
+    )
+
     if use_agent_loss:
+        agent_class_weight, agent_box_weight = (
+            _get_agent_loss_weights(config)
+        )
+
         agent_cls_loss, agent_box_loss = compute_wote_agent_loss(
-                                            targets["agent_states"],
-                                            targets["agent_labels"],
-                                            predictions["agent_states"],
-                                            predictions["agent_labels"],
-                                            config,
-                                            )
-        agent_class_weight = config.agent_class_weight if hasattr(config, "agent_class_weight") else 0.0
-        agent_box_weight = config.agent_box_weight if hasattr(config, "agent_box_weight") else 0.0
+            targets["agent_states"],
+            targets["agent_labels"],
+            predictions["agent_states"],
+            predictions["agent_labels"],
+            config,
+        )
 
-        loss_dict['agent_cls_loss'] = agent_cls_loss * agent_class_weight
-        loss_dict['agent_box_loss'] = agent_box_loss * agent_box_weight
+        # Direct supervision for the agent decoder.
+        loss_dict["agent_cls_loss"] = (
+            agent_cls_loss
+            * agent_class_weight
+        )
 
-        # KiBEV: per-agent motion loss (forward speed, yaw rate)
-        use_agent_motion = config.use_agent_motion if hasattr(config, "use_agent_motion") else True
+        loss_dict["agent_box_loss"] = (
+            agent_box_loss
+            * agent_box_weight
+        )
+
+        # --------------------------------------------------------------
+        # KiBEV: per-agent CTRV motion supervision
+        # --------------------------------------------------------------
+        use_agent_motion = getattr(
+            config,
+            "use_agent_motion",
+            True,
+        )
+
         if (
             use_agent_motion
             and "agent_motion_states" in predictions
         ):
+            if "agent_motion_states" not in targets:
+                raise KeyError(
+                    "use_agent_motion=True but "
+                    "'agent_motion_states' is missing from targets."
+                )
+
+            if "agent_motion_valid" not in targets:
+                raise KeyError(
+                    "use_agent_motion=True but "
+                    "'agent_motion_valid' is missing from targets."
+                )
+
             agent_motion_loss = compute_agent_motion_loss(
                 targets["agent_states"],
                 targets["agent_labels"],
@@ -72,16 +159,61 @@ def compute_wote_loss(
                 config,
             )
 
-            agent_motion_weight = (
-                config.agent_motion_weight
-                if hasattr(config, "agent_motion_weight")
-                else 1.0
+            agent_motion_weight = float(
+                getattr(
+                    config,
+                    "agent_motion_weight",
+                    1.0,
+                )
             )
 
             loss_dict["agent_motion_loss"] = (
                 agent_motion_loss
                 * agent_motion_weight
             )
+
+    # use_agent_loss = config.use_agent_loss if hasattr(config, "use_agent_loss") else True
+    # if use_agent_loss:
+    #     agent_cls_loss, agent_box_loss = compute_wote_agent_loss(
+    #                                         targets["agent_states"],
+    #                                         targets["agent_labels"],
+    #                                         predictions["agent_states"],
+    #                                         predictions["agent_labels"],
+    #                                         config,
+    #                                         )
+    #     agent_class_weight = config.agent_class_weight if hasattr(config, "agent_class_weight") else 0.0
+    #     agent_box_weight = config.agent_box_weight if hasattr(config, "agent_box_weight") else 0.0
+
+    #     loss_dict['agent_cls_loss'] = agent_cls_loss * agent_class_weight
+    #     loss_dict['agent_box_loss'] = agent_box_loss * agent_box_weight
+
+        # KiBEV: per-agent motion loss (forward speed, yaw rate)
+        # use_agent_motion = config.use_agent_motion if hasattr(config, "use_agent_motion") else True
+        # if (
+        #     use_agent_motion
+        #     and "agent_motion_states" in predictions
+        # ):
+        #     agent_motion_loss = compute_agent_motion_loss(
+        #         targets["agent_states"],
+        #         targets["agent_labels"],
+        #         predictions["agent_states"],
+        #         predictions["agent_labels"],
+        #         predictions["agent_motion_states"],
+        #         targets["agent_motion_states"],
+        #         targets["agent_motion_valid"],
+        #         config,
+        #     )
+
+        #     agent_motion_weight = (
+        #         config.agent_motion_weight
+        #         if hasattr(config, "agent_motion_weight")
+        #         else 1.0
+        #     )
+
+        #     loss_dict["agent_motion_loss"] = (
+        #         agent_motion_loss
+        #         * agent_motion_weight
+        #     )
         # if use_agent_motion and "agent_motion_states" in predictions:
         #     agent_motion_loss = compute_agent_motion_loss(
         #         targets["agent_states"],
@@ -222,28 +354,151 @@ def compute_sim_reward_loss(
 
     return sim_reward_loss
 
-def _hungarian_match_agents(gt_states, gt_valid, pred_states, pred_logits, config):
+# def _hungarian_match_agents(gt_states, gt_valid, pred_states, pred_logits, config):
+#     """
+#     Runs the Hungarian matching between ground-truth agents and predicted queries.
+#     Returns the permutation indices for aligned tensors.
+
+#     :return: ``matching`` list of ``(src_idx, tgt_idx)`` per batch element
+#     """
+#     ce_cost = _get_ce_cost(gt_valid, pred_logits)
+#     l1_cost = _get_l1_cost(gt_states, pred_states, gt_valid)
+
+#     agent_class_weight = config.agent_class_weight if hasattr(config, "agent_class_weight") else 0.0
+#     agent_box_weight = config.agent_box_weight if hasattr(config, "agent_box_weight") else 0.0
+#     cost = agent_class_weight * ce_cost + agent_box_weight * l1_cost
+#     cost = cost.cpu()
+
+#     indices = [linear_sum_assignment(c) for i, c in enumerate(cost)]
+#     matching = [
+#         (torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64))
+#         for i, j in indices
+#     ]
+#     return matching
+def _hungarian_match_agents(
+    gt_states,
+    gt_valid,
+    pred_states,
+    pred_logits,
+    config,
+):
     """
-    Runs the Hungarian matching between ground-truth agents and predicted queries.
-    Returns the permutation indices for aligned tensors.
+    Hungarian matching between GT agents and predicted agent queries.
 
-    :return: ``matching`` list of ``(src_idx, tgt_idx)`` per batch element
+    Matching cost:
+        C = lambda_cls * C_cls
+          + lambda_box * C_box
+
+    The same detection weights are also used by the final agent
+    classification / box regression losses.
     """
-    ce_cost = _get_ce_cost(gt_valid, pred_logits)
-    l1_cost = _get_l1_cost(gt_states, pred_states, gt_valid)
 
-    agent_class_weight = config.agent_class_weight if hasattr(config, "agent_class_weight") else 0.0
-    agent_box_weight = config.agent_box_weight if hasattr(config, "agent_box_weight") else 0.0
-    cost = agent_class_weight * ce_cost + agent_box_weight * l1_cost
-    cost = cost.cpu()
+    agent_class_weight, agent_box_weight = (
+        _get_agent_loss_weights(config)
+    )
 
-    indices = [linear_sum_assignment(c) for i, c in enumerate(cost)]
-    matching = [
-        (torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64))
-        for i, j in indices
+    # [B, num_pred, num_gt]
+    ce_cost = _get_ce_cost(
+        gt_valid,
+        pred_logits,
+    )
+
+    # Current implementation matches using x/y spatial distance.
+    # [B, num_pred, num_gt]
+    l1_cost = _get_l1_cost(
+        gt_states,
+        pred_states,
+        gt_valid,
+    )
+
+    cost = (
+        agent_class_weight * ce_cost
+        + agent_box_weight * l1_cost
+    )
+
+    # Hungarian assignment is non-differentiable;
+    # all matching costs are already detached inside the helpers.
+    cost = (
+        cost
+        .detach()
+        .float()
+        .cpu()
+    )
+
+    # Fail early rather than silently producing a corrupted assignment.
+    if not torch.isfinite(cost).all():
+        raise FloatingPointError(
+            "Non-finite Hungarian agent matching cost detected: "
+            f"nan={torch.isnan(cost).sum().item()}, "
+            f"inf={torch.isinf(cost).sum().item()}"
+        )
+
+    indices = [
+        linear_sum_assignment(batch_cost.numpy())
+        for batch_cost in cost
     ]
+
+    matching = [
+        (
+            torch.as_tensor(
+                src_idx,
+                dtype=torch.int64,
+            ),
+            torch.as_tensor(
+                tgt_idx,
+                dtype=torch.int64,
+            ),
+        )
+        for src_idx, tgt_idx in indices
+    ]
+
     return matching
 
+
+
+# def compute_wote_agent_loss(
+#     gt_states,
+#     gt_valid,
+#     pred_states,
+#     pred_logits,
+#     config,
+# ):
+#     """
+#     Hungarian matching loss for agent detection
+#     :param targets: dictionary of name tensor pairings
+#     :param predictions: dictionary of name tensor pairings
+#     :param config: global Transfuser config
+#     :return: detection loss
+#     """
+
+#     # gt_states, gt_valid = targets["agent_states"], targets["agent_labels"]
+#     # pred_states, pred_logits = predictions["agent_states"], predictions["agent_labels"]
+
+#     # visualize_agent_predictions(pred_states, gt_states, pred_logits, gt_valid)
+
+#     # save constants
+#     batch_dim, num_instances = pred_states.shape[:2]
+#     num_gt_instances = gt_valid.sum()
+#     num_gt_instances = num_gt_instances if num_gt_instances > 0 else num_gt_instances + 1
+
+#     indices = _hungarian_match_agents(gt_states, gt_valid, pred_states, pred_logits, config)
+#     idx = _get_src_permutation_idx(indices)
+#     idx = (idx[0].to(pred_states.device), idx[1].to(pred_states.device))
+
+#     pred_states_idx = pred_states[idx]
+#     gt_states_idx = torch.cat([t[i] for t, (_, i) in zip(gt_states, indices)], dim=0).to(pred_states.device)
+
+#     pred_valid_idx = pred_logits[idx]
+#     gt_valid_idx = torch.cat([t[i] for t, (_, i) in zip(gt_valid, indices)], dim=0).float().to(pred_states.device)
+
+#     l1_loss = F.l1_loss(pred_states_idx, gt_states_idx, reduction="none")
+#     l1_loss = l1_loss.sum(-1) * gt_valid_idx
+#     l1_loss = l1_loss.view(batch_dim, -1).sum() / num_gt_instances.to(pred_states.device)
+
+#     ce_loss = F.binary_cross_entropy_with_logits(pred_valid_idx, gt_valid_idx, reduction="none")
+#     ce_loss = ce_loss.view(batch_dim, -1).mean()
+
+#     return ce_loss, l1_loss
 
 def compute_wote_agent_loss(
     gt_states,
@@ -253,41 +508,108 @@ def compute_wote_agent_loss(
     config,
 ):
     """
-    Hungarian matching loss for agent detection
-    :param targets: dictionary of name tensor pairings
-    :param predictions: dictionary of name tensor pairings
-    :param config: global Transfuser config
-    :return: detection loss
+    Agent detection loss after Hungarian matching.
+
+    Args:
+        gt_states:
+            [B, N, 5]
+        gt_valid:
+            [B, N]
+        pred_states:
+            [B, N, 5]
+        pred_logits:
+            [B, N]
+
+    Returns:
+        agent_cls_loss
+        agent_box_loss
     """
 
-    # gt_states, gt_valid = targets["agent_states"], targets["agent_labels"]
-    # pred_states, pred_logits = predictions["agent_states"], predictions["agent_labels"]
+    batch_size = pred_states.shape[0]
 
-    # visualize_agent_predictions(pred_states, gt_states, pred_logits, gt_valid)
+    indices = _hungarian_match_agents(
+        gt_states,
+        gt_valid,
+        pred_states,
+        pred_logits,
+        config,
+    )
 
-    # save constants
-    batch_dim, num_instances = pred_states.shape[:2]
-    num_gt_instances = gt_valid.sum()
-    num_gt_instances = num_gt_instances if num_gt_instances > 0 else num_gt_instances + 1
-
-    indices = _hungarian_match_agents(gt_states, gt_valid, pred_states, pred_logits, config)
     idx = _get_src_permutation_idx(indices)
-    idx = (idx[0].to(pred_states.device), idx[1].to(pred_states.device))
 
+    idx = (
+        idx[0].to(pred_states.device),
+        idx[1].to(pred_states.device),
+    )
+
+    # --------------------------------------------------------------
+    # Gather matched predictions / GT
+    # --------------------------------------------------------------
     pred_states_idx = pred_states[idx]
-    gt_states_idx = torch.cat([t[i] for t, (_, i) in zip(gt_states, indices)], dim=0).to(pred_states.device)
+    pred_logits_idx = pred_logits[idx]
 
-    pred_valid_idx = pred_logits[idx]
-    gt_valid_idx = torch.cat([t[i] for t, (_, i) in zip(gt_valid, indices)], dim=0).float().to(pred_states.device)
+    gt_states_idx = torch.cat(
+        [
+            target[target_idx]
+            for target, (_, target_idx)
+            in zip(gt_states, indices)
+        ],
+        dim=0,
+    ).to(
+        device=pred_states.device,
+        dtype=pred_states.dtype,
+    )
 
-    l1_loss = F.l1_loss(pred_states_idx, gt_states_idx, reduction="none")
-    l1_loss = l1_loss.sum(-1) * gt_valid_idx
-    l1_loss = l1_loss.view(batch_dim, -1).sum() / num_gt_instances.to(pred_states.device)
+    gt_valid_idx = torch.cat(
+        [
+            target[target_idx]
+            for target, (_, target_idx)
+            in zip(gt_valid, indices)
+        ],
+        dim=0,
+    ).to(
+        device=pred_states.device,
+        dtype=pred_logits.dtype,
+    )
 
-    ce_loss = F.binary_cross_entropy_with_logits(pred_valid_idx, gt_valid_idx, reduction="none")
-    ce_loss = ce_loss.view(batch_dim, -1).mean()
+    # --------------------------------------------------------------
+    # Classification
+    #
+    # Every matched query receives positive / negative supervision.
+    # --------------------------------------------------------------
+    agent_cls_loss = F.binary_cross_entropy_with_logits(
+        pred_logits_idx,
+        gt_valid_idx,
+        reduction="mean",
+    )
 
-    return ce_loss, l1_loss
+    # --------------------------------------------------------------
+    # Box regression
+    #
+    # Only valid GT agents contribute.
+    # --------------------------------------------------------------
+    box_element_loss = F.l1_loss(
+        pred_states_idx,
+        gt_states_idx,
+        reduction="none",
+    ).sum(dim=-1)
+
+    valid_mask = gt_valid_idx.float()
+
+    num_valid_agents = (
+        valid_mask.sum()
+        .clamp_min(1.0)
+    )
+
+    agent_box_loss = (
+        box_element_loss
+        * valid_mask
+    ).sum() / num_valid_agents
+
+    return (
+        agent_cls_loss,
+        agent_box_loss,
+    )
 
 
 # def compute_agent_motion_loss(
