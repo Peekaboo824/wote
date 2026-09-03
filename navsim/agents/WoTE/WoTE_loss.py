@@ -12,6 +12,11 @@ from datetime import datetime
 from matplotlib.colors import ListedColormap, BoundaryNorm
 from typing import Dict, Any
 
+from navsim.agents.WoTE.WoTE_feedback import (
+    build_planning_corridor,
+    add_planned_ego_to_future_target,
+)
+
 def _get_agent_loss_weights(config):
     """
     Return agent detection loss / Hungarian matching weights.
@@ -67,6 +72,7 @@ def compute_wote_loss(
     targets,
     predictions,
     config,
+    current_epoch=0,
 ) -> torch.Tensor:
     loss_dict = {}
     # offset regression
@@ -104,13 +110,20 @@ def compute_wote_loss(
             _get_agent_loss_weights(config)
         )
 
+        agent_diag = {}
         agent_cls_loss, agent_box_loss = compute_wote_agent_loss(
             targets["agent_states"],
             targets["agent_labels"],
             predictions["agent_states"],
             predictions["agent_labels"],
             config,
+            diag=agent_diag,
         )
+
+        # Read-only non-finite diagnostics surface through the same
+        # loss_dict the lightning module logs to TensorBoard.
+        for diag_key, diag_val in agent_diag.items():
+            loss_dict[diag_key] = diag_val
 
         # Direct supervision for the agent decoder.
         loss_dict["agent_cls_loss"] = (
@@ -241,6 +254,85 @@ def compute_wote_loss(
         focal_loss_fn = FocalLoss(alpha=focal_loss_alpha, gamma=focal_loss_gamma)
         fut_map_loss = focal_loss_fn(predictions["fut_bev_semantic_map"], gt_fut_bev_semantic_map.long())
         loss_dict['fut_map_loss'] = fut_map_loss * config.fut_bev_semantic_weight
+
+    
+    if (
+        getattr(config, "use_planning_feedback", False)
+        and "feedback_fut_bev_semantic_map" in predictions
+    ):
+        logits = predictions["feedback_fut_bev_semantic_map"]
+        selected_traj = predictions["feedback_trajectory"].detach()
+
+        if "fut_bev_semantic_base" not in targets:
+            raise KeyError(
+                "Planning feedback requires 'fut_bev_semantic_base' "
+                "from WoTE_targets.py"
+            )
+
+        base_target = targets["fut_bev_semantic_base"].to(
+            device=logits.device
+        ).long()
+
+        feedback_target = add_planned_ego_to_future_target(
+            base_target=base_target,
+            trajectory=selected_traj,
+            pixel_size=float(config.bev_pixel_size),
+            ego_class=int(config.ego_box_map_idx),
+            ego_length=4.0,
+            ego_width=2.0,
+        )
+
+        spatial_weight = build_planning_corridor(
+            trajectory=selected_traj,
+            height=feedback_target.shape[-2],
+            width=feedback_target.shape[-1],
+            pixel_size=float(config.bev_pixel_size),
+            sigma_m=float(
+                getattr(config, "planning_corridor_sigma_m", 2.0)
+            ),
+            gain=float(
+                getattr(config, "planning_corridor_gain", 2.0)
+            ),
+            samples_per_segment=int(
+                getattr(config, "planning_corridor_samples", 4)
+            ),
+        ).to(
+            device=logits.device,
+            dtype=logits.dtype,
+        )
+
+        focal_none = FocalLoss(
+            alpha=getattr(config, "focal_loss_alpha", 0.5),
+            gamma=getattr(config, "focal_loss_gamma", 2.0),
+            reduction="none",
+        )
+        pixel_loss = focal_none(
+            logits,
+            feedback_target,
+        )
+
+        feedback_loss = (
+            pixel_loss * spatial_weight
+        ).sum() / spatial_weight.sum().clamp_min(1.0)
+
+        max_weight = float(config.planning_feedback_weight)
+        start_epoch = int(getattr(config, "feedback_start_epoch", 0))
+        ramp_epochs = int(getattr(config, "feedback_ramp_epochs", 0))
+
+        if current_epoch < start_epoch:
+            feedback_weight = 0.0
+        elif ramp_epochs > 0:
+            progress = min(
+                1.0,
+                (current_epoch - start_epoch + 1) / float(ramp_epochs),
+            )
+            feedback_weight = max_weight * progress
+        else:
+            feedback_weight = max_weight
+
+        loss_dict["planning_feedback_loss"] = (
+            feedback_loss * feedback_weight
+        )
 
     return loss_dict
 
@@ -500,12 +592,70 @@ def _hungarian_match_agents(
 
 #     return ce_loss, l1_loss
 
+def _write_agent_nonfinite_diag(diag, pred_logits, pred_states):
+    """
+    Record read-only non-finite diagnostics for the agent heads.
+
+    Writes ``diag_``-prefixed keys into ``diag``. Each value is a float
+    so the lightning module can log it to TensorBoard. This never raises
+    and never changes the loss: non-finite inputs only cause the same
+    downstream error they would have caused without this diagnostic.
+    """
+    try:
+        vals = torch.cat(
+            [
+                pred_logits.reshape(-1).to(torch.float64),
+                pred_states.to(torch.float64).reshape(-1),
+            ]
+        )
+    except Exception:
+        return
+
+    if vals.numel() == 0:
+        return
+
+    diag["diag_agent_nonfinite_total"] = (
+        float((~torch.isfinite(vals)).sum())
+    )
+    diag["diag_agent_peak_abs"] = float(
+        vals[torch.isfinite(vals)].abs().max()
+    ) if torch.isfinite(vals).any() else float("nan")
+
+    # Logits head (unbounded linear output): this is the usual culprit
+    # for ±inf leaking into the Hungarian CE cost.
+    logits = pred_logits.reshape(-1).to(torch.float64)
+    diag["diag_agent_logits_nan"] = float(torch.isnan(logits).sum())
+    diag["diag_agent_logits_inf"] = float(torch.isinf(logits).sum())
+    if torch.isfinite(logits).any():
+        diag["diag_agent_logits_peak_abs"] = float(
+            logits[torch.isfinite(logits)].abs().max()
+        )
+        diag["diag_agent_logits_mean_abs"] = float(
+            logits[torch.isfinite(logits)].abs().mean()
+        )
+
+    # Box head [B, N, 5] per-dimension check.
+    # Dim 0,1 = x/y (tanh-bounded), dim 2 = heading (tanh-bounded),
+    # dim 3,4 = width/length (unbounded -> NaN-prone).
+    flat = pred_states.reshape(-1, pred_states.shape[-1]).to(torch.float64)
+    for dim in range(flat.shape[1]):
+        dim_vals = flat[:, dim]
+        key = f"diag_agent_states_dim{dim}"
+        diag[f"{key}_nan"] = float(torch.isnan(dim_vals).sum())
+        diag[f"{key}_inf"] = float(torch.isinf(dim_vals).sum())
+        if torch.isfinite(dim_vals).any():
+            diag[f"{key}_peak_abs"] = float(
+                dim_vals[torch.isfinite(dim_vals)].abs().max()
+            )
+
+
 def compute_wote_agent_loss(
     gt_states,
     gt_valid,
     pred_states,
     pred_logits,
     config,
+    diag=None,
 ):
     """
     Agent detection loss after Hungarian matching.
@@ -519,6 +669,11 @@ def compute_wote_agent_loss(
             [B, N, 5]
         pred_logits:
             [B, N]
+        diag:
+            Optional mutable dict. When provided, read-only non-finite
+            diagnostics (NaN/Inf counts and peak magnitudes) are written
+            back under ``diag_``-prefixed keys. Never modifies training
+            behaviour; never raises.
 
     Returns:
         agent_cls_loss
@@ -526,6 +681,17 @@ def compute_wote_agent_loss(
     """
 
     batch_size = pred_states.shape[0]
+
+    # --------------------------------------------------------------
+    # Read-only non-finite diagnostics.
+    #
+    # Decides WHICH head blows up: the unbounded logits head
+    # (pred_logits) or the box head (pred_states), and for the box
+    # head WHICH dimension (x/y/heading are tanh-bounded, width/length
+    # and motion channels are not).
+    # --------------------------------------------------------------
+    if diag is not None:
+        _write_agent_nonfinite_diag(diag, pred_logits, pred_states)
 
     indices = _hungarian_match_agents(
         gt_states,

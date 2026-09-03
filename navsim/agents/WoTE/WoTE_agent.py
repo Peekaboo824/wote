@@ -4,6 +4,7 @@ import numpy as np
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 import pytorch_lightning as pl
+from pytorch_lightning.callbacks import ModelCheckpoint
 from torchvision import transforms
 
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
@@ -52,6 +53,8 @@ class WoTEAgent(AbstractAgent):
         self._lr = lr
         self.max_epochs = config.max_epochs if hasattr(config, 'max_epochs') else 100
         self.min_lr = config.min_lr if hasattr(config, 'min_lr') else 1e-6
+        self.warmup_epochs = config.warmup_epochs if hasattr(config, 'warmup_epochs') else 3
+        self.current_epoch = 0
 
         self.WoTE_model = WoTEModel(config)
 
@@ -66,6 +69,9 @@ class WoTEAgent(AbstractAgent):
         """Inherited, see superclass."""
 
         return self.__class__.__name__
+
+    def set_current_epoch(self, epoch):
+        self.current_epoch = int(epoch)
 
     def initialize(self) -> None:
         """Inherited, see superclass."""
@@ -98,6 +104,16 @@ class WoTEAgent(AbstractAgent):
     def get_feature_builders(self) -> List[AbstractFeatureBuilder]:
         return [WoTEFeatureBuilder(self.slice_indices, self.config)]
 
+    def get_training_callbacks(self) -> List[pl.Callback]:
+        return [
+            ModelCheckpoint(
+                filename="epoch={epoch:03d}-step={step}",
+                save_top_k=-1,
+                every_n_epochs=10,
+                save_last=False,
+            )
+        ]
+
     def forward(self, features: Dict[str, torch.Tensor], targets=None) -> Dict[str, torch.Tensor]:
         if not self.is_eval: #training
             return self.WoTE_model.forward_train(features, targets)
@@ -110,7 +126,7 @@ class WoTEAgent(AbstractAgent):
         targets: Dict[str, torch.Tensor],
         predictions: Dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        return compute_wote_loss(targets, predictions, self.config)
+        return compute_wote_loss(targets, predictions, self.config, current_epoch=self.current_epoch,)
 
     def get_optimizers(self) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:
         use_coslr_opt = self.config.use_coslr_opt if hasattr(self.config, 'use_coslr_opt') else False
@@ -166,7 +182,7 @@ class WoTEAgent(AbstractAgent):
             lr=self._lr,
             min_lr=self.min_lr,
             epochs=self.max_epochs,
-            warmup_epochs=3,
+            warmup_epochs=self.warmup_epochs,
         )
 
         if 'interval' in scheduler_cfg:

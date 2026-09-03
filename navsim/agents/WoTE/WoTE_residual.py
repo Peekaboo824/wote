@@ -17,8 +17,9 @@ The predictor is a small per-timestep CNN conditioned on (a) the current BEV,
 a per-spatial-cell conditioning map ``Z^i in R^{C x H x W}`` that is concatenated
 with ``B_t`` and ``B_{t+k}^{kin,i}`` before the mixing convolutions, so ``a^i``
 influences *every* spatial cell of the residual (not just a per-channel scalar
-gain).  The final output conv is zero-initialised so that at the start of
-training ``Delta B = 0`` and ``B_hat = B^{kin}``.
+gain).  The trajectory projection ``traj_proj`` and the final output conv are
+both zero-initialised so that at the start of training ``Delta B = 0`` and
+``B_hat = B^{kin}``.
 
 The module is fully differentiable and holds no persistent state, so it can be
 unit-tested in isolation.
@@ -46,6 +47,11 @@ class ResidualDynamicsPredictor(nn.Module):
 
         # trajectory embedding a^i -> spatial conditioning map Z in R^{C x H x W}
         self.traj_proj = nn.Linear(latent_dim, in_channels)
+        # zero-init so the conditioning map Z starts neutral; combined with the
+        # zero-init out conv this makes Delta B == 0 at training start.
+        nn.init.zeros_(self.traj_proj.weight)
+        if self.traj_proj.bias is not None:
+            nn.init.zeros_(self.traj_proj.bias)
 
         # concat(current, kinematic, trajectory-conditioning map) = 3C
         first_in = 2 * in_channels + in_channels
@@ -57,14 +63,11 @@ class ResidualDynamicsPredictor(nn.Module):
         )
 
         # final residual output conv, zero-initialised so Delta B ~= 0 at
-        # training start (B_hat == B^{kin}).
+        # training start (B_hat == B^{kin}).  traj_proj is also zeroed above,
+        # so the residual is exactly 0 initially regardless of the mix convs.
         self.out = nn.Conv2d(hidden, in_channels, kernel_size=1)
-        # nn.init.zeros_(self.out.weight)
-        # nn.init.zeros_(self.out.bias)
-        nn.init.normal_(
+        nn.init.zeros_(
             self.out.weight,
-            mean=0.0,
-            std=1e-3,
         )
 
         if self.out.bias is not None:

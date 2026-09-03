@@ -171,7 +171,15 @@ class WoTETargetBuilder(AbstractTargetBuilder):
 
         # for map targets
         ego_pose = StateSE2(*scene.frames[cur_map_index].ego_status.ego_pose)
-        fut_bev_semantic_map = self._compute_bev_semantic_map(fut_anno_in_cur_frame, scene.map_api, ego_pose)
+        # fut_bev_semantic_map = self._compute_bev_semantic_map(fut_anno_in_cur_frame, scene.map_api, ego_pose)
+        fut_bev_semantic_map = self._compute_bev_semantic_map(
+        fut_anno_in_cur_frame, scene.map_api, ego_pose
+        )
+
+        # Planning-feedback target BEFORE WoTE inserts a randomly sampled
+        # candidate ego box.  The feedback loss will insert the planner's
+        # actually selected refined trajectory instead.
+        result["fut_bev_semantic_base"] = fut_bev_semantic_map.clone()
 
         ## for maps with multiple ego boxes
         fut_bev_semantic_map_list = []

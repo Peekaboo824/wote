@@ -213,6 +213,10 @@ class WoTEModel(nn.Module):
 
         # KiBEV: learned residual dynamics predictor for the future BEV feature
         self.use_residual_bev = config.use_residual_bev if hasattr(config, 'use_residual_bev') else False
+        self.use_planning_feedback = getattr(config, "use_planning_feedback", False)
+        self.feedback_detach_agent_geometry = getattr(
+            config, "feedback_detach_agent_geometry", True
+        )
         self._kibev_diag = {"kin_std": [], "res_std": [], "fut_std": []}  # per-forward diagnostics
         self.future_idx = config.future_idx if hasattr(config, 'future_idx') else 11
         self.slice_indices = config.slice_indices if hasattr(config, 'slice_indices') else [3]
@@ -262,77 +266,147 @@ class WoTEModel(nn.Module):
         ego_feat_encoded = self._concatenate_ego_and_traj_features(ego_status_feat, trajectory_anchors_feat)
         return ego_feat_encoded, num_traj
 
-    def extract_trajectory_feature(self, features: Dict[str, torch.Tensor], targets=None) -> Dict[str, Any]:
-        """
-        Part 1: extract_trajectory_feature
-        Perform feature extraction, trajectory center processing, optional offset prediction, etc.
-        """
+    # def extract_trajectory_feature(self, features: Dict[str, torch.Tensor], targets=None) -> Dict[str, Any]:
+    #     """
+    #     Part 1: extract_trajectory_feature
+    #     Perform feature extraction, trajectory center processing, optional offset prediction, etc.
+    #     """
+    #     results = {}
+
+    #     # Extract input features
+    #     camera_feature = features["camera_feature"]
+    #     lidar_feature = features["lidar_feature"]
+    #     status_feature = features["status_feature"]
+
+    #     # Get batch size
+    #     batch_size = status_feature.shape[0]
+
+    #     # Process backbone and BEV features
+    #     backbone_bev_feature, flatten_bev_feature = self._process_backbone_features(
+    #         camera_feature, lidar_feature
+    #     )
+
+    #     # Get ego status features
+    #     ego_status_feat = self._get_ego_status_feature(status_feature)
+
+    #     # Get cluster center features
+    #     init_trajectory_anchor = self.trajectory_anchors.unsqueeze(0).repeat(batch_size, 1, 1, 1)
+    #     ego_feat_fixed_anchor_WoTE, num_traj = self.encode_traj_into_ego_feat(ego_status_feat, init_trajectory_anchor, batch_size)
+
+    #     # Optional offset prediction
+    #     offset_dict = self._predict_offset(ego_feat_fixed_anchor_WoTE, flatten_bev_feature)
+    #     results.update(offset_dict)
+        
+    #     # Optional losses
+    #     if self.use_agent_loss:
+    #         agents, agents_query = self._process_agent(batch_size, flatten_bev_feature) #flatten_bev_feature.shape torch.Size([32, 32, 256])
+    #         results.update(agents)
+    #     if self.use_map_loss:
+    #         bev_semantic_map, upsampled_bev_feature = self._process_map(flatten_bev_feature, batch_size)
+    #         results["bev_semantic_map"] = bev_semantic_map
+
+    #     if self.is_eval:
+    #         trajectory_offset = offset_dict["trajectory_offset"]
+    #         trajectory_offset_rewards = offset_dict["trajectory_offset_rewards"]
+    #         offseted_trajectory_anchors = init_trajectory_anchor + trajectory_offset
+    #         ego_feat_for_reward_network, _ = self.encode_traj_into_ego_feat(ego_status_feat, offseted_trajectory_anchors, batch_size)
+    #         # KiBEV: in eval the world model is conditioned on the refined
+    #         # (offseted) trajectories, so the ego future pose comes from those.
+    #         trajectories_used = offseted_trajectory_anchors
+    #     else:
+    #         # training
+    #         ego_feat_for_reward_network = ego_feat_fixed_anchor_WoTE
+    #         trajectories_used = init_trajectory_anchor
+
+    #     # KiBEV: the ego future pose for each candidate comes directly from the
+    #     # trajectory actually conditioning the world model (refined in eval,
+    #     # anchor in train) - NOT from a CTRV of the ego itself.
+    #     frame_interval = self.future_idx - self.slice_indices[0] - 1
+    #     ego_fut_poses = trajectories_used[:, frame_interval, :3].contiguous()  # [B, num_traj, 3]
+
+    #     # Return intermediate results for subsequent stages
+    #     trajectory_outputs = {
+    #         "results": results,  # May include offset_dict and other intermediate results
+    #         "batch_size": batch_size,
+    #         "num_traj": num_traj,
+    #         "flatten_bev_feature": flatten_bev_feature,
+    #         "ego_feat": ego_feat_for_reward_network,
+    #         "ego_fut_poses": ego_fut_poses,
+    #         # KiBEV: full per-step candidate poses [B, num_traj, num_poses, 3],
+    #         # used to build the per-timestep kinematic future BEV anchor.
+    #         "trajectories_used": trajectories_used,
+    #     }
+    #     return trajectory_outputs
+    
+    def extract_trajectory_feature(self, features, targets=None):
         results = {}
 
-        # Extract input features
         camera_feature = features["camera_feature"]
         lidar_feature = features["lidar_feature"]
         status_feature = features["status_feature"]
-
-        # Get batch size
         batch_size = status_feature.shape[0]
 
-        # Process backbone and BEV features
-        backbone_bev_feature, flatten_bev_feature = self._process_backbone_features(
+        _, flatten_bev_feature = self._process_backbone_features(
             camera_feature, lidar_feature
         )
-
-        # Get ego status features
         ego_status_feat = self._get_ego_status_feature(status_feature)
 
-        # Get cluster center features
-        init_trajectory_anchor = self.trajectory_anchors.unsqueeze(0).repeat(batch_size, 1, 1, 1)
-        ego_feat_fixed_anchor_WoTE, num_traj = self.encode_traj_into_ego_feat(ego_status_feat, init_trajectory_anchor, batch_size)
+        init_trajectory_anchor = self.trajectory_anchors.unsqueeze(0).repeat(
+            batch_size, 1, 1, 1
+        )
+        ego_feat_fixed_anchor_WoTE, num_traj = self.encode_traj_into_ego_feat(
+            ego_status_feat, init_trajectory_anchor, batch_size
+        )
 
-        # Optional offset prediction
-        offset_dict = self._predict_offset(ego_feat_fixed_anchor_WoTE, flatten_bev_feature)
+        offset_dict = self._predict_offset(
+            ego_feat_fixed_anchor_WoTE, flatten_bev_feature
+        )
         results.update(offset_dict)
-        
-        # Optional losses
+
+        # Always construct refined trajectories.  The ORIGINAL WoTE reward branch
+        # still uses fixed anchors in training and refined anchors in evaluation.
+        refined_trajectories = (
+            init_trajectory_anchor + offset_dict["trajectory_offset"]
+        )
+
         if self.use_agent_loss:
-            agents, agents_query = self._process_agent(batch_size, flatten_bev_feature) #flatten_bev_feature.shape torch.Size([32, 32, 256])
+            agents, _ = self._process_agent(batch_size, flatten_bev_feature)
             results.update(agents)
+
         if self.use_map_loss:
-            bev_semantic_map, upsampled_bev_feature = self._process_map(flatten_bev_feature, batch_size)
+            bev_semantic_map, _ = self._process_map(
+                flatten_bev_feature, batch_size
+            )
             results["bev_semantic_map"] = bev_semantic_map
 
         if self.is_eval:
-            trajectory_offset = offset_dict["trajectory_offset"]
-            trajectory_offset_rewards = offset_dict["trajectory_offset_rewards"]
-            offseted_trajectory_anchors = init_trajectory_anchor + trajectory_offset
-            ego_feat_for_reward_network, _ = self.encode_traj_into_ego_feat(ego_status_feat, offseted_trajectory_anchors, batch_size)
-            # KiBEV: in eval the world model is conditioned on the refined
-            # (offseted) trajectories, so the ego future pose comes from those.
-            trajectories_used = offseted_trajectory_anchors
+            ego_feat_for_reward_network, _ = self.encode_traj_into_ego_feat(
+                ego_status_feat, refined_trajectories, batch_size
+            )
+            trajectories_used = refined_trajectories
         else:
-            # training
+            # Preserve the official WoTE training path.
             ego_feat_for_reward_network = ego_feat_fixed_anchor_WoTE
             trajectories_used = init_trajectory_anchor
 
-        # KiBEV: the ego future pose for each candidate comes directly from the
-        # trajectory actually conditioning the world model (refined in eval,
-        # anchor in train) - NOT from a CTRV of the ego itself.
         frame_interval = self.future_idx - self.slice_indices[0] - 1
-        ego_fut_poses = trajectories_used[:, frame_interval, :3].contiguous()  # [B, num_traj, 3]
+        ego_fut_poses = trajectories_used[:, :, frame_interval, :3].contiguous()
 
-        # Return intermediate results for subsequent stages
-        trajectory_outputs = {
-            "results": results,  # May include offset_dict and other intermediate results
+        return {
+            "results": results,
             "batch_size": batch_size,
             "num_traj": num_traj,
             "flatten_bev_feature": flatten_bev_feature,
             "ego_feat": ego_feat_for_reward_network,
             "ego_fut_poses": ego_fut_poses,
-            # KiBEV: full per-step candidate poses [B, num_traj, num_poses, 3],
-            # used to build the per-timestep kinematic future BEV anchor.
             "trajectories_used": trajectories_used,
+
+            # Only used by the auxiliary feedback branch.
+            "ego_status_feat": ego_status_feat,
+            "init_trajectory_anchors": init_trajectory_anchor,
+            "refined_trajectories": refined_trajectories,
         }
-        return trajectory_outputs
+
 
     def extract_reward_feature(self, trajectory_outputs, targets) -> Dict[str, torch.Tensor]:
         # Retrieve necessary variables from the previous intermediate results
@@ -670,6 +744,8 @@ class WoTEModel(nn.Module):
                     kb = kin_bev.detach().reshape(batch_size, num_traj, -1)   # [B, T, prod(rest)]
                     rb = bev_residual.detach().reshape(batch_size, num_traj, -1)
                     cb = combined.detach().reshape(batch_size, num_traj, -1)
+                    if not (torch.isfinite(cb).all() and torch.isfinite(rb).all()):
+                        self._kibev_diag["main_nonfinite"] = True
                     self._kibev_diag.setdefault("kin_std", []).append(kb.std(dim=1).mean().item())
                     self._kibev_diag.setdefault("res_std", []).append(rb.std(dim=1).mean().item())
                     self._kibev_diag.setdefault("fut_std", []).append(cb.std(dim=1).mean().item())
@@ -900,6 +976,146 @@ class WoTEModel(nn.Module):
 
         return updated_bev_map
     
+
+    def _process_feedback_future_map(self, future_bev_flat):
+        """
+        Decode one feedback BEV per batch item.
+        future_bev_flat: [B, 64, C].
+        """
+        batch_size = future_bev_flat.shape[0]
+        pos = self.new_scene_bev_feature_pos_embed.weight[None].expand(
+            batch_size, -1, -1
+        )
+        x = future_bev_flat + pos
+        x = x.permute(0, 2, 1).reshape(batch_size, -1, 8, 8)
+        x = self._bev_upscale(x)
+        x = self.bev_upsample_head(x)
+        return self.bev_semantic_head(x)
+
+
+    def _build_planning_feedback(self, trajectory_outputs, final_rewards):
+        """
+        Build a training-only Planning -> Perception feedback branch.
+
+        Important gradient policy:
+        * selected trajectory: detached
+        * trajectory embedding: detached
+        * predicted agent geometry/motion/confidence: detached
+        * current BEV: NOT detached
+
+        Thus the auxiliary future-BEV loss refines the perception representation
+        and residual/semantic heads, but cannot optimize the planner by moving its
+        selected trajectory.
+        """
+        batch_size = trajectory_outputs["batch_size"]
+        results = trajectory_outputs["results"]
+
+        refined = trajectory_outputs["refined_trajectories"]
+        best_idx = final_rewards.detach().argmax(dim=-1)
+        batch_idx = torch.arange(
+            batch_size, device=refined.device
+        )
+
+        # Planner's own selected refined output.
+        selected_traj = refined[batch_idx, best_idx].detach()  # [B,8,3]
+
+        # Re-encode only the selected planner output. Detach the resulting
+        # conditioning token to prevent feedback gradients entering planning.
+        selected_feat, _ = self.encode_traj_into_ego_feat(
+            trajectory_outputs["ego_status_feat"],
+            selected_traj.unsqueeze(1),
+            batch_size,
+        )
+        selected_latent = selected_feat[:, 0, 0].detach()  # [B,C]
+
+        # Raw current BEV remains differentiable: this is where feedback should go.
+        current_flat = trajectory_outputs["flatten_bev_feature"]
+        current_bev = current_flat.reshape(
+            batch_size, 8, 8, -1
+        ).permute(0, 3, 1, 2).contiguous()
+
+        agent_states = results.get("agent_states", None)
+        agent_motion = results.get("agent_motion_states", None)
+        agent_conf = None
+        if "agent_labels" in results:
+            agent_conf = results["agent_labels"].float().sigmoid()
+
+        if getattr(self, "feedback_detach_agent_geometry", True):
+            if agent_states is not None:
+                agent_states = agent_states.detach()
+            if agent_motion is not None:
+                agent_motion = agent_motion.detach()
+            if agent_conf is not None:
+                agent_conf = agent_conf.detach()
+
+        horizon = (
+            selected_traj.shape[1]
+            * self.trajectory_sampling.interval_length
+        )
+
+        if agent_states is not None and agent_motion is not None:
+            world_transition = build_surrounding_agent_bev(
+                current_bev,
+                agent_states,
+                agent_motion,
+                time_offset=horizon,
+                agent_conf=agent_conf,
+            )
+        else:
+            world_transition = current_bev
+
+        # current_flat is the raw encoder BEV and has no explicitly injected
+        # current ego token, therefore clear_origin=False.
+        kin_bev = relocate_ego_in_bev(
+            world_transition,
+            selected_latent,
+            selected_traj[:, -1, :3],
+            clear_origin=False,
+        )
+
+        residual = self.residual_predictor(
+            current_bev,
+            kin_bev,
+            selected_latent,
+        )
+        future_bev = kin_bev + residual
+
+        # KiBEV diagnostics for the feedback path (train only).  Shapes are
+        # [B, C, 8, 8], no trajectory dimension to average over.
+        if not self.is_eval:
+            try:
+                fb_kin = kin_bev.detach()
+                fb_res = residual.detach()
+                fb_fut = future_bev.detach()
+                if not (
+                    torch.isfinite(fb_fut).all()
+                    and torch.isfinite(fb_res).all()
+                    and torch.isfinite(fb_kin).all()
+                ):
+                    self._kibev_diag["feedback_nonfinite"] = True
+                self._kibev_diag.setdefault("feedback_kin_std", []).append(fb_kin.std().item())
+                self._kibev_diag.setdefault("feedback_res_std", []).append(fb_res.std().item())
+                self._kibev_diag.setdefault("feedback_fut_std", []).append(fb_fut.std().item())
+            except Exception:
+                pass
+
+        future_flat = future_bev.permute(
+            0, 2, 3, 1
+        ).reshape(
+            batch_size, self.num_plan_queries, -1
+        )
+
+        feedback_semantic = self._process_feedback_future_map(
+            future_flat
+        )
+
+        return {
+            "feedback_fut_bev_semantic_map": feedback_semantic,
+            "feedback_trajectory": selected_traj,
+        }
+
+    
+    
     def select_best_trajectory(self, final_rewards, trajectory_anchors, batch_size):
         best_trajectory_idx = torch.argmax(final_rewards, dim=-1)  # Shape: [batch_size]
         poses = trajectory_anchors[best_trajectory_idx]  # Shape: [batch_size, 24]
@@ -935,48 +1151,109 @@ class WoTEModel(nn.Module):
             }
         return results
 
-    def forward_train(self, features, targets=None) -> Dict[str, torch.Tensor]:
+    # def forward_train(self, features, targets=None) -> Dict[str, torch.Tensor]:
+    #     self.is_eval = False
+    #     # Reset per-forward diagnostic accumulation
+    #     self._kibev_diag = {"kin_std": [], "res_std": [], "fut_std": []}
+    #     result = {}
+    #     encoder_results = self.process_trajectory_and_reward(features, targets)
+    #     cluster_feaure = encoder_results.pop("reward_feature")
+
+    #     # Reward each trajectory using MLP head
+    #     im_rewards = self.reward_head(cluster_feaure).squeeze(-1)  # Shape: [batch_size, 256]
+    #     im_rewards_softmax = torch.softmax(im_rewards, dim=-1)  # Shape: [batch_size, *, 256]
+    #     result["im_rewards"] = im_rewards_softmax
+
+    #     result["trajectory_anchors"] = self.trajectory_anchors
+    #     # Reward each trajectory using the additional metric reward heads if use_sim_reward is enabled
+    #     sim_rewards = [sim_reward_head(cluster_feaure) for sim_reward_head in self.sim_reward_heads]
+    #     sim_rewards = torch.cat(sim_rewards, dim=-1).permute(0, 2, 1).sigmoid()  # Concatenate metric rewards
+    #     result["sim_rewards"] = sim_rewards
+
+    #     if self.use_agent_loss:
+    #         result.update(encoder_results)
+
+    #     # ---- KiBEV discrimination diagnostics (train only) ----
+    #     try:
+    #         num_traj = im_rewards_softmax.shape[1]
+    #         # im_rewards entropy ratio: 1.0 == uniform/random ranking
+    #         p = im_rewards_softmax.detach()
+    #         ent = -(p * torch.clamp(p, min=1e-12).log()).sum(dim=-1).mean().item()
+    #         lg = math.log(num_traj)
+    #         result["diag_im_entropy_ratio"] = ent / lg
+    #         # final_rewards trajectory std (same merge as select_best_trajectory path)
+    #         # sim_rewards: [B, 5, num_traj]. weighted_reward_calculation wants a list
+    #         # of 5 tensors, each [B, num_traj, 1] (it squeezes -1 inside).
+    #         sim_5 = [sim_rewards[:, k, :].unsqueeze(-1) for k in range(sim_rewards.shape[1])]
+    #         combined_rewards = self.weighted_reward_calculation(im_rewards_softmax, sim_5)
+    #         result["diag_final_rewards_std"] = combined_rewards.detach().std(dim=-1).mean().item()
+    #         # per-horizon kin/residual/future BEV trajectory stds (from KiBEV steps)
+    #         for horizon, vals in self._kibev_diag.items():
+    #             if vals:
+    #                 result[f"diag_kibev_{horizon}"] = sum(vals) / len(vals)
+    #     except Exception:
+    #         pass
+
+    #     return result
+    
+    def forward_train(self, features, targets=None):
         self.is_eval = False
-        # Reset per-forward diagnostic accumulation
+
+        # Reset per-forward KiBEV diagnostics.
         self._kibev_diag = {"kin_std": [], "res_std": [], "fut_std": []}
-        result = {}
-        encoder_results = self.process_trajectory_and_reward(features, targets)
-        cluster_feaure = encoder_results.pop("reward_feature")
 
-        # Reward each trajectory using MLP head
-        im_rewards = self.reward_head(cluster_feaure).squeeze(-1)  # Shape: [batch_size, 256]
-        im_rewards_softmax = torch.softmax(im_rewards, dim=-1)  # Shape: [batch_size, *, 256]
-        result["im_rewards"] = im_rewards_softmax
+        # Keep the original WoTE reward path.
+        trajectory_outputs = self.extract_trajectory_feature(
+            features, targets
+        )
+        encoder_results = self.extract_reward_feature(
+            trajectory_outputs, targets
+        )
+        cluster_feature = encoder_results.pop("reward_feature")
 
-        result["trajectory_anchors"] = self.trajectory_anchors
-        # Reward each trajectory using the additional metric reward heads if use_sim_reward is enabled
-        sim_rewards = [sim_reward_head(cluster_feaure) for sim_reward_head in self.sim_reward_heads]
-        sim_rewards = torch.cat(sim_rewards, dim=-1).permute(0, 2, 1).sigmoid()  # Concatenate metric rewards
-        result["sim_rewards"] = sim_rewards
+        im_rewards = self.reward_head(cluster_feature).squeeze(-1)
+        im_rewards_softmax = torch.softmax(im_rewards, dim=-1)
 
-        if self.use_agent_loss:
-            result.update(encoder_results)
+        sim_rewards = [
+            head(cluster_feature) for head in self.sim_reward_heads
+        ]
+        sim_rewards = torch.cat(
+            sim_rewards, dim=-1
+        ).permute(0, 2, 1).sigmoid()
 
-        # ---- KiBEV discrimination diagnostics (train only) ----
-        try:
-            num_traj = im_rewards_softmax.shape[1]
-            # im_rewards entropy ratio: 1.0 == uniform/random ranking
-            p = im_rewards_softmax.detach()
-            ent = -(p * torch.clamp(p, min=1e-12).log()).sum(dim=-1).mean().item()
-            lg = math.log(num_traj)
-            result["diag_im_entropy_ratio"] = ent / lg
-            # final_rewards trajectory std (same merge as select_best_trajectory path)
-            # sim_rewards: [B, 5, num_traj]. weighted_reward_calculation wants a list
-            # of 5 tensors, each [B, num_traj, 1] (it squeezes -1 inside).
-            sim_5 = [sim_rewards[:, k, :].unsqueeze(-1) for k in range(sim_rewards.shape[1])]
-            combined_rewards = self.weighted_reward_calculation(im_rewards_softmax, sim_5)
-            result["diag_final_rewards_std"] = combined_rewards.detach().std(dim=-1).mean().item()
-            # per-horizon kin/residual/future BEV trajectory stds (from KiBEV steps)
-            for horizon, vals in self._kibev_diag.items():
-                if vals:
-                    result[f"diag_kibev_{horizon}"] = sum(vals) / len(vals)
-        except Exception:
-            pass
+        result = {
+            "im_rewards": im_rewards_softmax,
+            "sim_rewards": sim_rewards,
+            "trajectory_anchors": self.trajectory_anchors,
+        }
+        result.update(encoder_results)
+
+        if getattr(self, "use_planning_feedback", False):
+            # Selection is only used to choose the conditioning plan.
+            # All ranking scores are detached for the feedback branch.
+            sim_5 = [
+                sim_rewards[:, k, :].unsqueeze(-1).detach()
+                for k in range(sim_rewards.shape[1])
+            ]
+            final_rewards = self.weighted_reward_calculation(
+                im_rewards_softmax.detach(),
+                sim_5,
+            )
+
+            result.update(
+                self._build_planning_feedback(
+                    trajectory_outputs,
+                    final_rewards,
+                )
+            )
+
+        # KiBEV diagnostics: average each per-forward accumulated std list.
+        # This surfaces both the main residual path and the feedback path.
+        for diag_key, vals in self._kibev_diag.items():
+            if diag_key.endswith("_nonfinite"):
+                result[f"diag_kibev_{diag_key}"] = float(bool(vals))
+            elif isinstance(vals, list) and vals:
+                result[f"diag_kibev_{diag_key}"] = sum(vals) / len(vals)
 
         return result
 

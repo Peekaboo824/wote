@@ -79,9 +79,6 @@ class WoTEConfig:
     # detection
     num_bounding_boxes: int = 30
 
-    use_agent_loss: bool = True
-    agent_class_weight: float = 10.0
-    agent_box_weight: float = 1.0
 
     # KiBEV: per-agent motion (forward speed, yaw rate)
     use_agent_motion: bool = True
@@ -90,7 +87,19 @@ class WoTEConfig:
     motion_speed_min: float = -30.0
     motion_omega_max: float = 2.0
     motion_omega_min: float = -2.0
-    agent_motion_weight: float = 1.0
+    agent_motion_weight: float = 0.5
+
+
+    # Training-only Planning -> Perception feedback.
+    use_planning_feedback: bool = True
+    planning_feedback_weight: float = 0.02
+    feedback_start_epoch: int = 5
+    feedback_ramp_epochs: int = 5
+
+    planning_corridor_sigma_m: float = 2.0
+    planning_corridor_gain: float = 0.0
+    planning_corridor_samples: int = 4
+    feedback_detach_agent_geometry: bool = False
 
     # BEV mapping
     bev_semantic_classes = {
@@ -157,13 +166,13 @@ class WoTEConfig:
     # KiBEV future horizons.  K = 2 produces B_hat at t+2s and t+4s
     # (pose indices 3 and 7 of the 8-pose anchor); the last step always lands on
     # the fut_bev_semantic_map target (4s), the first on an intermediate horizon.
-    num_fut_timestep = 2
+    num_fut_timestep = 1
     use_traj_offset = True
 
     # KiBEV: learned residual dynamics predictor for the future BEV
     # (future_bev = kin_bev + bev_residual, where kin_bev is the CTRV/ego-motion
     #  physics anchor and bev_residual is predicted by ResidualDynamicsPredictor)
-    use_residual_bev: bool = True
+    use_residual_bev: bool = False
     # dimension of the per-timestep latent conditioning the residual (0 to disable)
     residual_latent_dim: int = 256
     # hidden width of the residual mixing convolutions
@@ -184,7 +193,9 @@ class WoTEConfig:
             }
         }
     }
-    max_epochs = 100
+    max_epochs: int = 100
+    min_lr: float = 1e-6
+    warmup_epochs: int = 3
 
     # loss weight
     traj_offset_loss_weight = 1.0
@@ -195,9 +206,8 @@ class WoTEConfig:
     # Agent detection supervision
     use_agent_loss: bool = True
 
-    agent_class_weight: float = 10.0
-    agent_box_weight: float = 1.0
+    agent_class_weight: float = 1.0
+    agent_box_weight: float = 0.1
 
-    # KiBEV motion
-    use_agent_motion: bool = True
-    agent_motion_weight: float = 1.0
+    reward_weights = [0.1, 1.0, 1.5, 1.0]
+

@@ -25,7 +25,14 @@ class AgentLightningModule(pl.LightningModule):
         else:
             prediction = self.agent.forward(features)
 
-        loss_dict = self.agent.compute_loss(features, targets, prediction)
+        if hasattr(self.agent, "set_current_epoch"):
+            self.agent.set_current_epoch(int(self.current_epoch))
+
+        loss_dict = self.agent.compute_loss(
+            features, targets, prediction
+        )
+
+        # loss_dict = self.agent.compute_loss(features, targets, prediction)
         if isinstance(loss_dict, Tensor):
             loss_dict = {"traj_loss": loss_dict}
 
